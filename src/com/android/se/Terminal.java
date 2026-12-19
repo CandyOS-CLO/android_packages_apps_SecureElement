@@ -23,6 +23,7 @@
 
 package com.android.se;
 
+
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
@@ -37,6 +38,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.HwBinder;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.Message;
 import android.os.RemoteException;
 import android.os.ServiceManager;
@@ -48,6 +50,8 @@ import android.se.omapi.ISecureElementSession;
 import android.se.omapi.SEService;
 import android.util.Log;
 
+import com.android.internal.annotations.VisibleForTesting;
+import com.android.internal.telephony.uicc.IccUtils;
 import com.android.se.SecureElementService.SecureElementSession;
 import com.android.se.internal.ByteArrayConverter;
 import com.android.se.security.AccessControlEnforcer;
@@ -59,14 +63,13 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.MissingResourceException;
 import java.util.NoSuchElementException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
-/**
- * Each Terminal represents a Secure Element.
- * Communicates to the SE via SecureElement HAL.
- */
+/** Each Terminal represents a Secure Element. Communicates to the SE via SecureElement HAL. */
 public class Terminal {
 
     private final String mTag;
@@ -83,7 +86,8 @@ public class Terminal {
     private static final int EVENT_NOTIFY_STATE_CHANGE = 2;
 
     private final int mMaxGetHalRetryCount = 5;
-    private int mGetHalRetryCount = 0;
+    private volatile int mGetHalRetryCount = 0;
+    private final AtomicBoolean mIsInitializing = new AtomicBoolean(false);
 
     private ISecureElement mSEHal;
     private android.hardware.secure_element.V1_2.ISecureElement mSEHal12;
@@ -95,97 +99,82 @@ public class Terminal {
     private static final String SECURE_ELEMENT_PRIVILEGED_OPERATION_PERMISSION =
             "android.permission.SECURE_ELEMENT_PRIVILEGED_OPERATION";
 
-    public static final byte[] ISD_R_AID =
-            new byte[]{
-                    (byte) 0xA0,
-                    (byte) 0x00,
-                    (byte) 0x00,
-                    (byte) 0x05,
-                    (byte) 0x59,
-                    (byte) 0x10,
-                    (byte) 0x10,
-                    (byte) 0xFF,
-                    (byte) 0xFF,
-                    (byte) 0xFF,
-                    (byte) 0xFF,
-                    (byte) 0x89,
-                    (byte) 0x00,
-                    (byte) 0x00,
-                    (byte) 0x01,
-                    (byte) 0x00,
-            };
 
-    private ISecureElementHalCallback.Stub mHalCallback = new ISecureElementHalCallback.Stub() {
-        @Override
-        public void onStateChange(boolean state) {
-            stateChange(state, "");
-        }
-    };
+
+    private ISecureElementHalCallback.Stub mHalCallback =
+            new ISecureElementHalCallback.Stub() {
+                @Override
+                public void onStateChange(boolean state) {
+                    stateChange(state, "");
+                }
+            };
 
     private android.hardware.secure_element.V1_1.ISecureElementHalCallback.Stub mHalCallback11 =
             new android.hardware.secure_element.V1_1.ISecureElementHalCallback.Stub() {
-        @Override
-        public void onStateChange_1_1(boolean state, String reason) {
-            stateChange(state, reason);
-        }
+                @Override
+                public void onStateChange_1_1(boolean state, String reason) {
+                    stateChange(state, reason);
+                }
 
-        public void onStateChange(boolean state) {
-            return;
-        }
-    };
+                public void onStateChange(boolean state) {
+                    return;
+                }
+            };
 
     private android.hardware.secure_element.ISecureElementCallback.Stub mAidlCallback =
-                new android.hardware.secure_element.ISecureElementCallback.Stub() {
-        @Override
-        public void onStateChange(boolean state, String debugReason) {
-            stateChange(state, debugReason);
-        }
+            new android.hardware.secure_element.ISecureElementCallback.Stub() {
+                @Override
+                public void onStateChange(boolean state, String debugReason) {
+                    stateChange(state, debugReason);
+                }
 
-        @Override
-        public int getInterfaceVersion() {
-            return super.VERSION;
-        }
+                @Override
+                public int getInterfaceVersion() {
+                    return super.VERSION;
+                }
 
-        @Override
-        public String getInterfaceHash() {
-            return super.HASH;
-        }
-    };
+                @Override
+                public String getInterfaceHash() {
+                    return super.HASH;
+                }
+            };
 
     private void stateChange(boolean state, String reason) {
-        synchronized (mLock) {
-            Log.i(mTag, "OnStateChange:" + state + " reason:" + reason);
-            mIsConnected = state;
-            if (!state) {
-                if (mAccessControlEnforcer != null) {
-                    mAccessControlEnforcer.reset();
+        mHandler.post(() -> {
+            synchronized (mLock) {
+                Log.i(mTag, "OnStateChange:" + state + " reason:" + reason);
+                mIsConnected = state;
+                if (!state) {
+                    if (mAccessControlEnforcer != null) {
+                        mAccessControlEnforcer.reset();
+                    }
+                    SecureElementStatsLog.write(
+                            SecureElementStatsLog.SE_STATE_CHANGED,
+                            SecureElementStatsLog.SE_STATE_CHANGED__STATE__DISCONNECTED,
+                            reason,
+                            mName);
+                } else {
+                    // If any logical channel in use is in the channel list, it
+                    // should be closed because the access control enforcer
+                    // allowed to open it by checking the access rules retrieved
+                    // before. Now we are going to retrieve the rules again and
+                    // the new rules can be different from the previous ones.
+                    closeChannels();
+                    try {
+                        initializeAccessControl();
+                    } catch (Exception e) {
+                        // ignore
+                    }
+                    mDefaultApplicationSelectedOnBasicChannel = true;
+                    SecureElementStatsLog.write(
+                            SecureElementStatsLog.SE_STATE_CHANGED,
+                            SecureElementStatsLog.SE_STATE_CHANGED__STATE__CONNECTED,
+                            reason,
+                            mName);
                 }
-                SecureElementStatsLog.write(
-                        SecureElementStatsLog.SE_STATE_CHANGED,
-                        SecureElementStatsLog.SE_STATE_CHANGED__STATE__DISCONNECTED,
-                        reason,
-                        mName);
-            } else {
-                // If any logical channel in use is in the channel list, it should be closed
-                // because the access control enfocer allowed to open it by checking the access
-                // rules retrieved before. Now we are going to retrieve the rules again and
-                // the new rules can be different from the previous ones.
-                closeChannels();
-                try {
-                    initializeAccessControl();
-                } catch (Exception e) {
-                    // ignore
-                }
-                mDefaultApplicationSelectedOnBasicChannel = true;
-                SecureElementStatsLog.write(
-                        SecureElementStatsLog.SE_STATE_CHANGED,
-                        SecureElementStatsLog.SE_STATE_CHANGED__STATE__CONNECTED,
-                        reason,
-                        mName);
             }
-
-            mHandler.sendMessage(mHandler.obtainMessage(EVENT_NOTIFY_STATE_CHANGE, state));
-        }
+            sendStateChangedBroadcast(state);
+        });
     }
 
     private void sendStateChangedBroadcast(boolean state) {
@@ -194,7 +183,8 @@ public class Terminal {
         intent.putExtra(SEService.EXTRA_READER_NAME, mName);
         intent.putExtra(SEService.EXTRA_READER_STATE, state);
         mContext.sendBroadcastAsUser(intent, UserHandle.CURRENT);
-    };
+    }
+    ;
 
     class SecureElementDeathRecipient implements HwBinder.DeathRecipient, Binder.DeathRecipient {
         // for AIDL
@@ -223,43 +213,78 @@ public class Terminal {
                 }
             }
             mGetHalRetryCount = 0;
-            mHandler.sendMessageDelayed(mHandler.obtainMessage(EVENT_GET_HAL, 0),
-                    GET_SERVICE_DELAY_MILLIS);
+            mHandler.sendMessageDelayed(
+                    mHandler.obtainMessage(EVENT_GET_HAL, 0), GET_SERVICE_DELAY_MILLIS);
         }
     }
 
     private SecureElementDeathRecipient mDeathRecipient = new SecureElementDeathRecipient();
 
-    private Handler mHandler = new Handler() {
-        @Override
-        public void handleMessage(Message message) {
-            switch (message.what) {
-                case EVENT_GET_HAL:
-                    try {
-                        if (mName.startsWith(SecureElementService.ESE_TERMINAL)) {
-                            initialize(true);
-                        } else {
-                            initialize(false);
-                        }
-                    } catch (Exception e) {
-                        Log.e(mTag, mName + " could not be initialized again");
-                        if (mGetHalRetryCount < mMaxGetHalRetryCount) {
-                            mGetHalRetryCount++;
-                            sendMessageDelayed(obtainMessage(EVENT_GET_HAL, 0),
-                                    GET_SERVICE_DELAY_MILLIS);
-                        } else {
-                            Log.e(mTag, mName + " reach maximum retry count");
-                        }
+    // Tether the Handler to the Main Looper to allow Terminal objects to be
+    // safely instantiated in background threads without crashing.
+    private Handler mHandler =
+            new Handler(Looper.getMainLooper()) {
+                @Override
+                public void handleMessage(Message message) {
+                    switch (message.what) {
+                        case EVENT_GET_HAL:
+                            // Atomically check and acquire the lock. Skip spawning thread if
+                            // already
+                            // running.
+                            if (!mIsInitializing.compareAndSet(false, true)) {
+                                Log.w(
+                                        mTag,
+                                        mName
+                                                + " initialization already in progress. "
+                                                + "Skipping duplicate request.");
+                                break;
+                            }
+
+                            new Thread(
+                                            () -> {
+                                                try {
+                                                    if (mName.startsWith(
+                                                            SecureElementService.ESE_TERMINAL)) {
+                                                        initialize(true);
+                                                    } else {
+                                                        initialize(false);
+                                                    }
+                                                } catch (Exception e) {
+                                                    Log.e(
+                                                            mTag,
+                                                            mName
+                                                                    + " could not be initialized"
+                                                                    + " again");
+                                                    if (mGetHalRetryCount < mMaxGetHalRetryCount) {
+                                                        mGetHalRetryCount++;
+                                                        sendMessageDelayed(
+                                                                obtainMessage(EVENT_GET_HAL, 0),
+                                                                GET_SERVICE_DELAY_MILLIS);
+                                                    } else {
+                                                        Log.e(
+                                                                mTag,
+                                                                mName
+                                                                        + " reach maximum retry"
+                                                                        + " count");
+                                                    }
+                                                } finally {
+                                                    // Guaranteed to release the lock when the
+                                                    // background
+                                                    // execution completes
+                                                    mIsInitializing.set(false);
+                                                }
+                                            },
+                                            "SE-GetHal-Thread")
+                                    .start();
+                            break;
+                        case EVENT_NOTIFY_STATE_CHANGE:
+                            sendStateChangedBroadcast((boolean) message.obj);
+                            break;
+                        default:
+                            break;
                     }
-                    break;
-                case EVENT_NOTIFY_STATE_CHANGE:
-                    sendStateChangedBroadcast((boolean) message.obj);
-                    break;
-                default:
-                    break;
-            }
-        }
-    };
+                }
+            };
 
     public Terminal(String name, Context context) {
         mContext = context;
@@ -293,9 +318,11 @@ public class Terminal {
 
             if (mAidlHal == null) {
                 try {
-                    mSEHal = mSEHal11 = mSEHal12 =
-                            android.hardware.secure_element.V1_2.ISecureElement.getService(
-                                    mName, retryOnFail);
+                    mSEHal =
+                            mSEHal11 =
+                                    mSEHal12 =
+                                            android.hardware.secure_element.V1_2.ISecureElement
+                                                    .getService(mName, retryOnFail);
                 } catch (Exception e) {
                     Log.d(mTag, "SE Hal V1.2 is not supported");
                 }
@@ -303,9 +330,10 @@ public class Terminal {
 
             if (mSEHal12 == null && mAidlHal == null) {
                 try {
-                    mSEHal = mSEHal11 =
-                            android.hardware.secure_element.V1_1.ISecureElement.getService(
-                                    mName, retryOnFail);
+                    mSEHal =
+                            mSEHal11 =
+                                    android.hardware.secure_element.V1_1.ISecureElement.getService(
+                                            mName, retryOnFail);
                 } catch (Exception e) {
                     Log.d(mTag, "SE Hal V1.1 is not supported");
                 }
@@ -358,9 +386,7 @@ public class Terminal {
         return result;
     }
 
-    /**
-     * Closes the given channel
-     */
+    /** Closes the given channel */
     public void closeChannel(Channel channel) {
         if (channel == null) {
             return;
@@ -397,9 +423,7 @@ public class Terminal {
         }
     }
 
-    /**
-     * Cleans up all the channels in use.
-     */
+    /** Cleans up all the channels in use. */
     public void closeChannels() {
         synchronized (mLock) {
             Collection<Channel> col = mChannels.values();
@@ -410,9 +434,7 @@ public class Terminal {
         }
     }
 
-    /**
-     * Closes the terminal.
-     */
+    /** Closes the terminal. */
     public void close() {
         synchronized (mLock) {
             if (mAidlHal != null) {
@@ -436,9 +458,7 @@ public class Terminal {
         return mName;
     }
 
-    /**
-     * Returns the ATR of the Secure Element, or null if not available.
-     */
+    /** Returns the ATR of the Secure Element, or null if not available. */
     public byte[] getAtr() {
         if (!mIsConnected) {
             return null;
@@ -474,8 +494,8 @@ public class Terminal {
     /**
      * Selects the default application on the basic channel.
      *
-     * If there is an exception selecting the default application, select
-     * is performed with the default access control aid.
+     * <p>If there is an exception selecting the default application, select is performed with the
+     * default access control aid.
      */
     public void selectDefaultApplication() {
         try {
@@ -518,13 +538,18 @@ public class Terminal {
     }
 
     /**
-     * Opens a Basic Channel with the given AID and P2 paramters
-     * with the given device app reference package name or uuid
+     * Opens a Basic Channel with the given AID and P2 parameters with the given device app reference
+     * package name or uuid
      */
-    public Channel openBasicChannel(SecureElementSession session, byte[] aid, byte p2,
-            ISecureElementListener listener, String packageName, byte[] uuid,
-            int pid) throws IOException,
-            NoSuchElementException {
+    public Channel openBasicChannel(
+            SecureElementSession session,
+            byte[] aid,
+            byte p2,
+            ISecureElementListener listener,
+            String packageName,
+            byte[] uuid,
+            int pid)
+            throws IOException, NoSuchElementException {
         if (aid != null && aid.length == 0) {
             aid = null;
         } else if (aid != null && (aid.length < 5 || aid.length > 16)) {
@@ -535,17 +560,19 @@ public class Terminal {
 
         ChannelAccess channelAccess = null;
         if (packageName != null) {
-            Log.w(mTag, "Enable access control on basic channel for package name: "
-                    + packageName);
+            Log.w(mTag, "Enable access control on basic channel for package name: " + packageName);
             SecureElementStatsLog.write(
                     SecureElementStatsLog.SE_OMAPI_REPORTED,
                     SecureElementStatsLog.SE_OMAPI_REPORTED__OPERATION__OPEN_CHANNEL,
                     mName,
                     packageName);
         } else if (uuid != null) {
-            Log.w(mTag, "Enable access control on basic channel for uid: "
-                    + Binder.getCallingUid()
-                    + " UUID: " + Arrays.toString(uuid));
+            Log.w(
+                    mTag,
+                    "Enable access control on basic channel for uid: "
+                            + Binder.getCallingUid()
+                            + " UUID: "
+                            + Arrays.toString(uuid));
             SecureElementStatsLog.write(
                     SecureElementStatsLog.SE_OMAPI_REPORTED,
                     SecureElementStatsLog.SE_OMAPI_REPORTED__OPERATION__OPEN_CHANNEL,
@@ -553,8 +580,8 @@ public class Terminal {
                     Arrays.toString(uuid));
         }
         try {
-            // For application without privilege permission or carrier privilege,
-            // openBasicChannel with UICC terminals should be rejected.
+            // For application without privilege permission, openBasicChannel with UICC
+            // terminals should be rejected.
             if (packageName != null || uuid != null) {
                 channelAccess = setUpChannelAccess(aid, packageName, uuid, pid, true);
             }
@@ -578,8 +605,8 @@ public class Terminal {
 
             if (mAidlHal != null) {
                 try {
-                    responseList.add(mAidlHal.openBasicChannel(
-                                aid == null ? new byte[0] : aid, p2));
+                    responseList.add(
+                            mAidlHal.openBasicChannel(aid == null ? new byte[0] : aid, p2));
                 } catch (RemoteException e) {
                     throw new IOException(e.getMessage());
                 } catch (ServiceSpecificException e) {
@@ -587,11 +614,13 @@ public class Terminal {
                 }
             } else {
                 try {
-                    mSEHal.openBasicChannel(byteArrayToArrayList(aid), p2,
+                    mSEHal.openBasicChannel(
+                            byteArrayToArrayList(aid),
+                            p2,
                             new ISecureElement.openBasicChannelCallback() {
                                 @Override
-                                public void onValues(ArrayList<Byte> responseObject,
-                                                     byte halStatus) {
+                                public void onValues(
+                                        ArrayList<Byte> responseObject, byte halStatus) {
                                     status[0] = halStatus;
                                     responseList.add(arrayListToByteArray(responseObject));
                                     return;
@@ -615,13 +644,12 @@ public class Terminal {
                 throw new IOException("OpenBasicChannel() failed with status FAILED");
             } else if (status[0] != SecureElementStatus.SUCCESS) {
                 Log.e(mTag, "OpenBasicChannel() failed with unknown status: " + status[0]);
-                throw new IOException("OpenBasicChannel() failed with unknown status: "
-                        + status[0]);
+                throw new IOException(
+                        "OpenBasicChannel() failed with unknown status: " + status[0]);
             }
 
             byte[] selectResponse = responseList.get(0);
-            Channel basicChannel = new Channel(session, this, 0, selectResponse, aid,
-                    listener);
+            Channel basicChannel = new Channel(session, this, 0, selectResponse, aid, listener);
             basicChannel.setChannelAccess(channelAccess);
 
             if (aid != null) {
@@ -632,21 +660,22 @@ public class Terminal {
         }
     }
 
-    /**
-     * Opens a logical Channel without Channel Access initialization.
-     */
-    public Channel openLogicalChannelWithoutChannelAccess(byte[] aid) throws IOException,
-            NoSuchElementException {
+    /** Opens a logical Channel without Channel Access initialization. */
+    public Channel openLogicalChannelWithoutChannelAccess(byte[] aid)
+            throws IOException, NoSuchElementException {
         return openLogicalChannel(null, aid, (byte) 0x00, null, null, null, 0);
     }
 
-    /**
-     * Opens a logical Channel with AID for the given package name or uuid
-     */
-    public Channel openLogicalChannel(SecureElementSession session, byte[] aid, byte p2,
-            ISecureElementListener listener, String packageName,
-            byte[] uuid, int pid) throws IOException,
-            NoSuchElementException {
+    /** Opens a logical Channel with AID for the given package name or uuid */
+    public Channel openLogicalChannel(
+            SecureElementSession session,
+            byte[] aid,
+            byte p2,
+            ISecureElementListener listener,
+            String packageName,
+            byte[] uuid,
+            int pid)
+            throws IOException, NoSuchElementException {
         if (aid != null && aid.length == 0) {
             aid = null;
         } else if (aid != null && (aid.length < 5 || aid.length > 16)) {
@@ -664,9 +693,12 @@ public class Terminal {
                     mName,
                     packageName);
         } else if (uuid != null) {
-            Log.w(mTag, "Enable access control on logical channel for uid: "
-                    + Binder.getCallingUid()
-                    + " UUID: " + Arrays.toString(uuid));
+            Log.w(
+                    mTag,
+                    "Enable access control on logical channel for uid: "
+                            + Binder.getCallingUid()
+                            + " UUID: "
+                            + Arrays.toString(uuid));
             SecureElementStatsLog.write(
                     SecureElementStatsLog.SE_OMAPI_REPORTED,
                     SecureElementStatsLog.SE_OMAPI_REPORTED__OPERATION__OPEN_CHANNEL,
@@ -700,11 +732,13 @@ public class Terminal {
                 }
             } else {
                 try {
-                    mSEHal.openLogicalChannel(byteArrayToArrayList(aid), p2,
+                    mSEHal.openLogicalChannel(
+                            byteArrayToArrayList(aid),
+                            p2,
                             new ISecureElement.openLogicalChannelCallback() {
                                 @Override
-                                public void onValues(LogicalChannelResponse response,
-                                                     byte halStatus) {
+                                public void onValues(
+                                        LogicalChannelResponse response, byte halStatus) {
                                     status[0] = halStatus;
                                     responseArray[0] = response;
                                     return;
@@ -728,25 +762,25 @@ public class Terminal {
                 throw new NoSuchElementException("OpenLogicalChannel() failed");
             }
 
-            if (responseArray[0] == null || responseArray[0].channelNumber <= 0
+            if (responseArray[0] == null
+                    || responseArray[0].channelNumber <= 0
                     || status[0] != SecureElementStatus.SUCCESS) {
-                Log.e(mTag, "OpenLogicalChannel() failed or channelNumber <= 0, status: "
-                        + status[0]);
+                Log.e(
+                        mTag,
+                        "OpenLogicalChannel() failed or channelNumber <= 0, status: " + status[0]);
                 return null;
             }
             int channelNumber = responseArray[0].channelNumber;
             byte[] selectResponse = arrayListToByteArray(responseArray[0].selectResponse);
-            Channel logicalChannel = new Channel(session, this, channelNumber,
-                    selectResponse, aid, listener);
+            Channel logicalChannel =
+                    new Channel(session, this, channelNumber, selectResponse, aid, listener);
             logicalChannel.setChannelAccess(channelAccess);
             mChannels.put(channelNumber, logicalChannel);
             return logicalChannel;
         }
     }
 
-    /**
-     * Returns true if the given AID can be selected on the Terminal
-     */
+    /** Returns true if the given AID can be selected on the Terminal */
     public boolean isAidSelectable(byte[] aid) {
         if (aid == null) {
             throw new NullPointerException("aid must not be null");
@@ -773,7 +807,9 @@ public class Terminal {
             LogicalChannelResponse[] responseArray = new LogicalChannelResponse[1];
             byte[] status = new byte[1];
             try {
-                mSEHal.openLogicalChannel(byteArrayToArrayList(aid), (byte) 0x00,
+                mSEHal.openLogicalChannel(
+                        byteArrayToArrayList(aid),
+                        (byte) 0x00,
                         new ISecureElement.openLogicalChannelCallback() {
                             @Override
                             public void onValues(LogicalChannelResponse response, byte halStatus) {
@@ -815,9 +851,7 @@ public class Terminal {
             rsp = transmit(cmd);
         } else if (sw1 == 0x61) {
             do {
-                byte[] getResponseCmd = new byte[]{
-                        cmd[0], (byte) 0xC0, 0x00, 0x00, (byte) sw2
-                };
+                byte[] getResponseCmd = new byte[] {cmd[0], (byte) 0xC0, 0x00, 0x00, (byte) sw2};
                 byte[] tmp = transmitInternal(getResponseCmd);
                 byte[] aux = rsp;
                 rsp = new byte[aux.length + tmp.length - 2];
@@ -863,11 +897,9 @@ public class Terminal {
         return rsp;
     }
 
-    /**
-     * Checks if the application is authorized to receive the transaction event.
-     */
-    public boolean[] isNfcEventAllowed(PackageManager packageManager, byte[] aid,
-            String[] packageNames) {
+    /** Checks if the application is authorized to receive the transaction event. */
+    public boolean[] isNfcEventAllowed(
+            PackageManager packageManager, byte[] aid, String[] packageNames) {
         if (!mIsConnected) {
             // Return if not connected
             return null;
@@ -877,11 +909,27 @@ public class Terminal {
             Log.i(mTag, "isNfcEventAllowed: No access rules for checking.");
             return null;
         }
-        mAccessControlEnforcer.setPackageManager(packageManager);
+
+        List<List<byte[]>> allAppCertHashes = new ArrayList<>(packageNames.length);
+        for (String packageName : packageNames) {
+            try {
+                allAppCertHashes.add(
+                        mAccessControlEnforcer.getAppCertHashes(packageManager, packageName));
+            } catch (Exception e) {
+                Log.e(
+                        mTag,
+                        "isNfcEventAllowed: Failed to get cert hash for "
+                                + packageName
+                                + ": "
+                                + e.getMessage());
+                allAppCertHashes.add(null);
+            }
+        }
 
         synchronized (mLock) {
             try {
-                return mAccessControlEnforcer.isNfcEventAllowed(aid, packageNames);
+                return mAccessControlEnforcer.isNfcEventAllowed(
+                        aid, packageNames, allAppCertHashes);
             } catch (Exception e) {
                 Log.i(mTag, "isNfcEventAllowed Exception: " + e.getMessage());
                 return null;
@@ -889,9 +937,7 @@ public class Terminal {
         }
     }
 
-    /**
-     * Returns true if the Secure Element is present
-     */
+    /** Returns true if the Secure Element is present */
     public boolean isSecureElementPresent() {
         try {
             if (mAidlHal != null) {
@@ -910,14 +956,12 @@ public class Terminal {
         }
     }
 
-    /**
-     * Reset the Secure Element. Return true if success, false otherwise.
-     */
+    /** Reset the Secure Element. Return true if success, false otherwise. */
     public boolean reset() {
         synchronized (mLock) {
             mContext.enforceCallingOrSelfPermission(
-                android.Manifest.permission.SECURE_ELEMENT_PRIVILEGED_OPERATION,
-                "Need SECURE_ELEMENT_PRIVILEGED_OPERATION permission");
+                    android.Manifest.permission.SECURE_ELEMENT_PRIVILEGED_OPERATION,
+                    "Need SECURE_ELEMENT_PRIVILEGED_OPERATION permission");
             if (mSEHal12 == null && mAidlHal == null) {
                 return false;
             }
@@ -944,11 +988,10 @@ public class Terminal {
         return false;
     }
 
-    /**
-     * Initialize the Access Control and set up the channel access.
-     */
-    private ChannelAccess setUpChannelAccess(byte[] aid, String packageName, byte[] uuid, int pid,
-            boolean isBasicChannel) throws IOException, MissingResourceException {
+    /** Initialize the Access Control and set up the channel access. */
+    private ChannelAccess setUpChannelAccess(
+            byte[] aid, String packageName, byte[] uuid, int pid, boolean isBasicChannel)
+            throws IOException, MissingResourceException {
         boolean checkRefreshTag = true;
         if (packageName != null && isPrivilegedApplication(packageName)) {
             return ChannelAccess.getPrivilegeAccess(packageName, pid);
@@ -963,18 +1006,42 @@ public class Terminal {
             // It is too much to check the refresh tag in this case.
             checkRefreshTag = false;
         }
-        mAccessControlEnforcer.setPackageManager(mContext.getPackageManager());
+        PackageManager pm = getPackageManagerForCallingUid();
 
-        // Check carrier privilege when AID is not ISD-R
-        if (packageName != null && getName().startsWith(SecureElementService.UICC_TERMINAL)
-                && !Arrays.equals(aid, ISD_R_AID)) {
+        List<byte[]> appCertHashes = null;
+        if (packageName != null) {
             try {
-                PackageManager pm = mContext.getPackageManager();
+                appCertHashes = mAccessControlEnforcer.getAppCertHashes(pm, packageName);
+            } catch (Exception e) {
+                Log.e(mTag, "setUpChannelAccess: Failed to get cert hash: " + e.getMessage());
+            }
+        } else if (uuid != null) {
+            appCertHashes = new ArrayList<byte[]>();
+            appCertHashes.add(uuid);
+        }
+
+        if (packageName != null && getName().startsWith(SecureElementService.UICC_TERMINAL)) {
+            if (isBasicChannel) {
+                // Basic channel is categorically banned for all installable apps via OMAPI.
+                throw new MissingResourceException(
+                        "openBasicChannel is not allowed for UICC.", "", "");
+            } else if (IccUtils.isRestrictedAid(aid)) {
+                // Block all callers (including Carrier Apps) from telecom restricted AIDs
+                if (aid == null || aid.length == 0) {
+                    // Preserve legacy behavior by having Terminal intercepts UOE and returns
+                    // null instead of crashing.
+                    throw new UnsupportedOperationException(
+                            "null/empty aid is not accepted in UICC terminal.");
+                }
+                throw new SecurityException("Restricted AID is not allowed in UICC terminal.");
+            }
+
+            try {
                 if (pm != null) {
-                    PackageInfo pkgInfo =
-                            pm.getPackageInfo(packageName, PackageManager.GET_SIGNATURES);
+                    PackageInfo pkgInfo = pm.getPackageInfo(packageName, 0);
                     // Do not check the refresh tag for carrier privilege
-                    if (mAccessControlEnforcer.checkCarrierPrivilege(pkgInfo, false)) {
+                    if (mAccessControlEnforcer.checkCarrierPrivilege(
+                            pkgInfo, appCertHashes, false)) {
                         Log.i(mTag, "setUp PrivilegeAccess for CarrierPrivilegeApplication. ");
                         return ChannelAccess.getCarrierPrivilegeAccess(packageName, pid);
                     }
@@ -984,20 +1051,13 @@ public class Terminal {
             } catch (Exception e) {
                 Log.e(mTag, "checkCarrierPrivilege() Exception: " + e.getMessage());
             }
-            if (isBasicChannel) {
-                throw new MissingResourceException("openBasicChannel is not allowed.", "", "");
-            } else if (aid == null) {
-                // openLogicalChannel with null aid is only allowed for privilege applications
-                throw new UnsupportedOperationException(
-                        "null aid is not accepted in UICC terminal.");
-            }
         }
 
         synchronized (mLock) {
             try {
                 ChannelAccess channelAccess =
-                        mAccessControlEnforcer.setUpChannelAccess(aid, packageName, uuid,
-                                checkRefreshTag);
+                        mAccessControlEnforcer.setUpChannelAccess(
+                                aid, appCertHashes, packageName, checkRefreshTag);
                 channelAccess.setCallingPid(pid);
                 return channelAccess;
             } catch (IOException | MissingResourceException e) {
@@ -1008,11 +1068,23 @@ public class Terminal {
         }
     }
 
-    /**
-     * Initializes the Access Control for this Terminal
-     */
-    private synchronized void initializeAccessControl() throws IOException,
-            MissingResourceException {
+    private PackageManager getPackageManagerForUid(int uid) {
+        UserHandle user = UserHandle.getUserHandleForUid(uid);
+        try {
+            return mContext.createContextAsUser(user, /*flags=*/ 0).getPackageManager();
+        } catch (Exception e) {
+            Log.e(mTag, "Failed to get PackageManager for user " + user, e);
+            return mContext.getPackageManager();
+        }
+    }
+
+    private PackageManager getPackageManagerForCallingUid() {
+        return getPackageManagerForUid(Binder.getCallingUid());
+    }
+
+    /** Initializes the Access Control for this Terminal */
+    private synchronized void initializeAccessControl()
+            throws IOException, MissingResourceException {
         synchronized (mLock) {
             if (mAccessControlEnforcer == null) {
                 mAccessControlEnforcer = new AccessControlEnforcer(this);
@@ -1030,14 +1102,12 @@ public class Terminal {
         }
     }
 
-    /**
-     * Checks if Secure Element Privilege permission exists for the given package
-     */
+    /** Checks if Secure Element Privilege permission exists for the given package */
     private boolean isPrivilegedApplication(String packageName) {
-        PackageManager pm = mContext.getPackageManager();
+        PackageManager pm = getPackageManagerForCallingUid();
         if (pm != null) {
-            return (pm.checkPermission(SECURE_ELEMENT_PRIVILEGED_OPERATION_PERMISSION,
-                    packageName) == PackageManager.PERMISSION_GRANTED);
+            return (pm.checkPermission(SECURE_ELEMENT_PRIVILEGED_OPERATION_PERMISSION, packageName)
+                    == PackageManager.PERMISSION_GRANTED);
         }
         return false;
     }
@@ -1046,14 +1116,20 @@ public class Terminal {
         return mAccessControlEnforcer;
     }
 
+    @VisibleForTesting
+    void setAccessControlEnforcerForTest(AccessControlEnforcer enforcer) {
+        mAccessControlEnforcer = enforcer;
+    }
+
     public Context getContext() {
         return mContext;
     }
 
-    /**
-     * Checks if Carrier Privilege exists for the given package
-     */
+    /** Checks if Carrier Privilege exists for the given package */
     public boolean checkCarrierPrivilegeRules(PackageInfo pInfo) {
+        if (pInfo == null) {
+            return false;
+        }
         boolean checkRefreshTag = true;
         if (mAccessControlEnforcer == null || mAccessControlEnforcer.isNoRuleFound()) {
             try {
@@ -1063,11 +1139,23 @@ public class Terminal {
             }
             checkRefreshTag = false;
         }
-        mAccessControlEnforcer.setPackageManager(mContext.getPackageManager());
+        PackageManager pm =
+                pInfo.applicationInfo != null
+                        ? getPackageManagerForUid(pInfo.applicationInfo.uid)
+                        : mContext.getPackageManager();
+
+        List<byte[]> appCertHashes = null;
+        try {
+            appCertHashes = mAccessControlEnforcer.getAppCertHashes(pm, pInfo.packageName);
+        } catch (Exception e) {
+            Log.e(mTag, "checkCarrierPrivilegeRules: Failed to get cert hash: " + e.getMessage());
+            return false;
+        }
 
         synchronized (mLock) {
             try {
-                return mAccessControlEnforcer.checkCarrierPrivilege(pInfo, checkRefreshTag);
+                return mAccessControlEnforcer.checkCarrierPrivilege(
+                        pInfo, appCertHashes, checkRefreshTag);
             } catch (Exception e) {
                 Log.i(mTag, "checkCarrierPrivilege() Exception: " + e.getMessage());
                 return false;
@@ -1151,8 +1239,8 @@ public class Terminal {
         @Override
         public ISecureElementSession openSession() throws RemoteException {
             if (!isSecureElementPresent()) {
-                throw new ServiceSpecificException(SEService.IO_ERROR,
-                        "Secure Element is not present.");
+                throw new ServiceSpecificException(
+                        SEService.IO_ERROR, "Secure Element is not present.");
             }
 
             synchronized (mLock) {
